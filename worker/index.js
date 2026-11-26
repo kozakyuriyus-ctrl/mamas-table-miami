@@ -85,6 +85,15 @@ const STATUS_KEYBOARD = [
 // In-memory rate limits (reset on Worker cold start — acceptable for simple protection)
 const rateLimitMap = new Map();
 const placesRateLimitMap = new Map();
+// Contact form: separate bucket from preorder/catering so a contact spam burst
+// can't lock out legitimate preorder traffic from the same IP (or vice versa).
+const CONTACT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const CONTACT_RATE_LIMIT_MAX = 5;
+const contactRateLimitMap = new Map();
+// Dedupe: same phone + same message resubmitted within this window is forwarded
+// to Telegram only once.
+const CONTACT_DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+const contactDedupeMap = new Map();
 
 function checkPlacesRateLimit(ip) {
   const now = Date.now();
@@ -195,6 +204,55 @@ function checkRateLimit(ip) {
   entry.count += 1;
   rateLimitMap.set(key, entry);
   return entry.count <= RATE_LIMIT_MAX;
+}
+
+function checkContactRateLimit(ip) {
+  const now = Date.now();
+  const key = String(ip || "unknown");
+  let entry = contactRateLimitMap.get(key) ?? { count: 0, resetAt: now + CONTACT_RATE_LIMIT_WINDOW_MS };
+  if (now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + CONTACT_RATE_LIMIT_WINDOW_MS };
+  }
+  entry.count += 1;
+  contactRateLimitMap.set(key, entry);
+  return entry.count <= CONTACT_RATE_LIMIT_MAX;
+}
+
+// Catches obviously fake phone numbers (e.g. 1000000000) that pass the
+// client-side allSameDigit-only check but are clearly not real contact numbers.
+function isFakeContactPhone(rawPhone) {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return true;
+  if (/^(\d)\1+$/.test(digits)) return true; // all same digit
+  const core = digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
+  if (/^0+$/.test(core)) return true; // e.g. 1000000000, 0000000000
+  if (new Set(digits).size <= 2) return true; // e.g. 1010101010
+  if (/^(0123456789|1234567890|9876543210)$/.test(core)) return true; // sequential
+  return false;
+}
+
+// Same phone + same message resubmitted within CONTACT_DEDUPE_WINDOW_MS is
+// treated as a duplicate: caller should skip the Telegram send but still
+// report success so the sender's UI doesn't show an error.
+// Read-only: does NOT record the attempt. Call markContactRequestSent() only
+// after a successful Telegram delivery, so a failed send can be retried
+// without being mistaken for a duplicate.
+function isDuplicateContactRequest(phone, message) {
+  const now = Date.now();
+  const key = `${normalizePhone(phone)}:${String(message || "").trim().toLowerCase()}`;
+  const lastSeen = contactDedupeMap.get(key);
+  return typeof lastSeen === "number" && now - lastSeen < CONTACT_DEDUPE_WINDOW_MS;
+}
+
+function markContactRequestSent(phone, message) {
+  const now = Date.now();
+  const key = `${normalizePhone(phone)}:${String(message || "").trim().toLowerCase()}`;
+  contactDedupeMap.set(key, now);
+  if (contactDedupeMap.size > 1000) {
+    for (const [k, ts] of contactDedupeMap) {
+      if (now - ts > CONTACT_DEDUPE_WINDOW_MS) contactDedupeMap.delete(k);
+    }
+  }
 }
 
 async function fetchMenuWithCache() {
@@ -1296,13 +1354,24 @@ ${locationLines ? `\n<b>Адрес:</b>\n${esc(locationLines)}` : ""}${comment ?
 
 async function handleContactRequest(request, env, json) {
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (!checkRateLimit(ip)) {
+  if (!checkContactRateLimit(ip)) {
     return json({ ok: false, error: "rate_limited", message: "Too many requests. Try again in 15 minutes." }, 429);
+  }
+
+  // Content-Type guard
+  if (!(request.headers.get("Content-Type") || "").includes("application/json")) {
+    return json({ ok: false, error: "invalid_content_type", message: "Expected JSON body." }, 400);
+  }
+
+  // Body size guard
+  const bodyText = await request.text();
+  if (bodyText.length > MAX_BODY_SIZE) {
+    return json({ ok: false, error: "body_too_large", message: "Request too large." }, 413);
   }
 
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(bodyText);
   } catch {
     return json({ ok: false, error: "invalid_json" }, 400);
   }
@@ -1330,6 +1399,26 @@ async function handleContactRequest(request, env, json) {
     }
   }
 
+  // Field length limits (reject rather than silently truncate — oversized
+  // fields are a common spam/flood signal)
+  const FIELD_MAX = { name: 120, phone: 40, topic: 40, message: 3000, date: 20, guests: 20, area: 120, contactPref: 40, comment: 1500 };
+  for (const [key, max] of Object.entries(FIELD_MAX)) {
+    if (body[key] != null && String(body[key]).length > max) {
+      return json({ ok: false, error: "validation_error", field: key, message: `Field too long: ${key}` }, 400);
+    }
+  }
+
+  // Explicitly fake phone numbers (e.g. 1000000000)
+  if (isFakeContactPhone(body.phone)) {
+    return json({ ok: false, error: "validation_error", field: "phone", message: "Invalid phone number." }, 400);
+  }
+
+  // Valid topic enum
+  const VALID_TOPICS = ["menu", "custom", "celebration", "catering", "other"];
+  if (!VALID_TOPICS.includes(String(body.topic))) {
+    return json({ ok: false, error: "validation_error", field: "topic", message: "Invalid topic." }, 400);
+  }
+
   // Sanitise
   const s = (v) => String(v ?? "").trim().slice(0, 500);
   const name        = s(body.name);
@@ -1342,6 +1431,10 @@ async function handleContactRequest(request, env, json) {
   const contactPref = s(body.contactPref);
   const comment     = s(body.comment);
   const lang        = ["ru", "en", "uk"].includes(body.lang) ? body.lang : "ru";
+
+  // Duplicate of the same request (same phone + same message) within a short
+  // window: accept but skip the Telegram send so we don't spam the chat.
+  const isDuplicate = !isTestMode && isDuplicateContactRequest(phone, message);
 
   const contactId = generateContactId();
 
@@ -1377,7 +1470,7 @@ ${comment ? `\n<b>Comment:</b>\n${esc(comment)}` : ""}
 Lang: ${esc(lang)}
 Sent: ${getMiamiTimeLabel()} ET`;
 
-  if (!isTestMode) {
+  if (!isTestMode && !isDuplicate) {
     const tgRes = await sendTelegramToRecipients(env, {
       text:       tgMessage,
       parse_mode: "HTML",
@@ -1385,9 +1478,10 @@ Sent: ${getMiamiTimeLabel()} ET`;
     if (!tgRes.ok) {
       return json({ ok: false, error: "telegram_error", message: "Failed to deliver message." }, 502);
     }
+    markContactRequestSent(phone, message);
   }
 
-  return json({ ok: true, contactId, testMode: isTestMode || undefined });
+  return json({ ok: true, contactId, testMode: isTestMode || undefined, duplicate: isDuplicate || undefined });
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
