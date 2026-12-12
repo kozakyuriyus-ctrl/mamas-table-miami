@@ -542,6 +542,30 @@
     }
   },
   {
+    "id": "turkey-cutlets",
+    "category": "main-dishes",
+    "image": "assets/images/main-dishes/turkey-cutlets.webp",
+    "price": 18,
+    "name": {
+      "ru": "Котлеты из индейки",
+      "en": "Turkey Cutlets",
+      "uk": "Котлети з індички"
+    },
+    "description": {
+      "ru": "Сочные домашние котлеты из фарша индейки с нежной текстурой и золотистой корочкой.",
+      "en": "Juicy homemade ground turkey cutlets with a tender texture and a golden crust.",
+      "uk": "Соковиті домашні котлети з фаршу індички з ніжною текстурою та золотистою скоринкою."
+    },
+    "unit": "lb",
+    "sizeRu": "Вес: 1 lb (454 г) · 2 порции",
+    "sizeEn": "Size: 1 lb (454 g) · Serves 2",
+    "sizeUa": "Вага: 1 lb (454 г) · 2 порції",
+    "orderSize": {
+      "value": 1,
+      "unit": "lb"
+    }
+  },
+  {
     "id": "fish-cutlets",
     "category": "main-dishes",
     "image": "assets/images/main-dishes/fish-cutlets.webp",
